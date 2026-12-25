@@ -6,31 +6,31 @@ This repository is worked on ImmortalWrt with MTK OpenWrt Feeds patches imported
 
 ## Commit Cutoff Revisions
 
-### ImmortalWrt: [ce35a9e](https://github.com/immortalwrt/immortalwrt/commit/ce35a9e4ef1b87fbbc2146036ce6693e4242861a)
+### ImmortalWrt: [8ad73ba](https://github.com/immortalwrt/immortalwrt/commit/8ad73ba681cad9344e94cd4ca2093d681fe28471)
 
 ```
-Merge Official Source
+projectsmirrors: drop dead kernel mirror
 
 Signed-off-by: Tianling Shen <cnsztl@immortalwrt.org>
+(cherry picked from commit 6e4641e185d08dc48298c32157fbcb12aa831d08)
 ```
 
-### MTK OpenWrt Feeds: [08196fa](https://github.com/mediatek/mtk-openwrt-feeds/commit/08196fa6e5d338ce88aa0002f781e2d24289b1f1)
+### MTK OpenWrt Feeds: [dc15e8a](https://github.com/mediatek/mtk-openwrt-feeds/commit/dc15e8aadeace4d739cade5d11907559b9bb1bcc)
 
 ```
-[HIGH][openwrt-25][MAC80211][WiFi7][Fix build failure due to license header]
+[kernel-6.12][common][eth/ppe][Fix build warnings and errors for 32-bit and config compatibility]
 
 [Description]
-Fix image build failure for MP4.3 release SDK.
+Fix build warnings and errors for 32-bit and config compatibility.
+ - Fix build error without CONFIG_XFRM.
+ - Fix 64-bit division by using div64_u64().
+ - Fix printf format warning by casting addr to unsigned long long.
+ - Guard usxgmii debugfs entry with CONFIG_PCS_MTK_USXGMII.
 
 [Root Cause]
-Relevant release patch already includes license header, while internal
-commit does not. Hence, duplicate license header is automatically
-added when transforming commit to patch, causing patching conflict.
+N/A
 
 [Solution]
-Avoid adding duplicate license header.
-
-[Release-log]
 N/A
 
 [How to Verify]
@@ -39,7 +39,8 @@ N/A
 [Info to Customer]
 N/A
 
-Change-Id: Ieb659d0c7763cf11ce2e63cc6bdc53cc2f674000
+
+Change-Id: I97a527f70bd320612c211206602e622fc6cf6fff
 ```
 
 ### l1parser: [081bb31](https://github.com/chasey-dev/l1parser/commit/081bb31211efc74594d25bfd1bb5811f3408a205)
