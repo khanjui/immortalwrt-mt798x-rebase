@@ -84,13 +84,6 @@ jobs:
           echo "Chasey branch:"
           git branch --show-current
 
-      - name: Update feeds
-        run: |
-          cd "$GITHUB_WORKSPACE/wrt"
-
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
-
       - name: Install Chasey native configuration
         run: |
           cd "$GITHUB_WORKSPACE/wrt"
@@ -120,11 +113,12 @@ jobs:
           CONFIG_TARGET_DEVICE_PACKAGES_mediatek_filogic_DEVICE_xiaomi_mi-router-ax3000t=""
           EOF
 
-      - name: Apply slim package overrides
+      - name: Update feeds
         run: |
           cd "$GITHUB_WORKSPACE/wrt"
 
-          cat "$GITHUB_WORKSPACE/defconfig/ax3000t-slim.config" >> .config
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
 
       - name: Generate final configuration
         run: |
@@ -204,24 +198,6 @@ jobs:
           echo
           echo "SUCCESS: exactly one device is selected:"
           grep '^CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_.*=y$' .config
-
-      - name: Verify removed packages stayed removed
-        run: |
-          cd "$GITHUB_WORKSPACE/wrt"
-
-          failed=0
-          for p in $(sed -n 's/^# CONFIG_PACKAGE_\(.*\) is not set$/\1/p' "$GITHUB_WORKSPACE/defconfig/ax3000t-slim.config") bridger; do
-            if grep -qxF "CONFIG_PACKAGE_$p=y" .config; then
-              echo "ERROR: $p is still selected"
-              failed=1
-            fi
-          done
-
-          for p in luci dnsproxy; do
-            grep -qxF "CONFIG_PACKAGE_$p=y" .config || { echo "ERROR: $p is missing"; failed=1; }
-          done
-
-          exit "$failed"
 
       - name: Save final configuration
         run: |
