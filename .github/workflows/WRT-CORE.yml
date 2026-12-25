@@ -84,6 +84,13 @@ jobs:
           echo "Chasey branch:"
           git branch --show-current
 
+      - name: Update feeds
+        run: |
+          cd "$GITHUB_WORKSPACE/wrt"
+
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
       - name: Install Chasey native configuration
         run: |
           cd "$GITHUB_WORKSPACE/wrt"
@@ -112,13 +119,6 @@ jobs:
           CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_xiaomi_mi-router-ax3000t=y
           CONFIG_TARGET_DEVICE_PACKAGES_mediatek_filogic_DEVICE_xiaomi_mi-router-ax3000t=""
           EOF
-
-      - name: Update feeds
-        run: |
-          cd "$GITHUB_WORKSPACE/wrt"
-
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
 
       - name: Generate final configuration
         run: |
