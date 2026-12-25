@@ -84,6 +84,13 @@ jobs:
           echo "Chasey branch:"
           git branch --show-current
 
+      - name: Update feeds
+        run: |
+          cd "$GITHUB_WORKSPACE/wrt"
+
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
       - name: Install Chasey native configuration
         run: |
           cd "$GITHUB_WORKSPACE/wrt"
@@ -118,13 +125,6 @@ jobs:
           cd "$GITHUB_WORKSPACE/wrt"
 
           cat "$GITHUB_WORKSPACE/defconfig/ax3000t-slim.config" >> .config
-
-      - name: Update feeds
-        run: |
-          cd "$GITHUB_WORKSPACE/wrt"
-
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
 
       - name: Generate final configuration
         run: |
