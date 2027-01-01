@@ -71,6 +71,15 @@ jobs:
 
           echo "WRT_HASH=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
+      - name: Install MT7981 Q62 test patch
+        run: |
+          set -eu
+          cd "$GITHUB_WORKSPACE/wrt"
+          patchdir=target/linux/mediatek/patches-6.12
+          test -d "$patchdir"
+          install -m 0644 "$GITHUB_WORKSPACE/999-zzz-9900-mt7981-q62-red-trial.patch" "$patchdir/"
+          sha256sum "$patchdir/999-zzz-9900-mt7981-q62-red-trial.patch"
+
       - name: Verify Chasey source
         run: |
           cd "$GITHUB_WORKSPACE/wrt"
