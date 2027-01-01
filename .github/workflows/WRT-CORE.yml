@@ -71,14 +71,19 @@ jobs:
 
           echo "WRT_HASH=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
-      - name: Install MT7981 Q62 test patch
+      - name: Install AXQ v2 patch and router utility
         run: |
-          set -eu
+          set -euo pipefail
           cd "$GITHUB_WORKSPACE/wrt"
           patchdir=target/linux/mediatek/patches-6.12
+          patch=999-zzz-9901-mt7981-axq-v2.patch
           test -d "$patchdir"
-          install -m 0644 "$GITHUB_WORKSPACE/999-zzz-9900-mt7981-q62-red-trial.patch" "$patchdir/"
-          sha256sum "$patchdir/999-zzz-9900-mt7981-q62-red-trial.patch"
+          test ! -e "$patchdir/999-zzz-9900-mt7981-q62-red-trial.patch"
+          install -m 0644 "$GITHUB_WORKSPACE/$patch" "$patchdir/$patch"
+          install -Dm755 "$GITHUB_WORKSPACE/axq-test-v2.sh" files/usr/sbin/axq-test-v2
+          sed -i 's/\r$//' "$patchdir/$patch" files/usr/sbin/axq-test-v2
+          sh -n files/usr/sbin/axq-test-v2
+          sha256sum "$patchdir/$patch" files/usr/sbin/axq-test-v2
 
       - name: Verify Chasey source
         run: |
@@ -133,7 +138,11 @@ jobs:
         run: |
           cd "$GITHUB_WORKSPACE/wrt"
 
+          sed -i -e '/^CONFIG_CCACHE=/d' -e '/^# CONFIG_CCACHE is not set/d' -e '/^CONFIG_CCACHE_DIR=/d' .config
+          grep -qx CONFIG_DEVEL=y .config || echo CONFIG_DEVEL=y >> .config
+          echo CONFIG_CCACHE=y >> .config
           make defconfig
+          grep -qx CONFIG_CCACHE=y .config
 
       - name: Verify final target BEFORE compilation
         run: |
@@ -217,17 +226,99 @@ jobs:
           cp .config \
             "upload/Config-${WRT_CONFIG}-${WRT_INFO}-${WRT_BRANCH}-${WRT_DATE}.txt"
 
+      - name: Identify compatible build tools
+        id: fingerprint
+        run: |
+          set -euo pipefail
+          cd wrt
+          # Cache only matching host tools and cross compiler, never a kernel tree.
+          key=$({
+            echo "$PWD $WRT_REPO $WRT_BRANCH $RUNNER_ARCH"
+            git rev-parse HEAD:tools HEAD:toolchain HEAD:include HEAD:scripts HEAD:config
+            sha256sum rules.mk Makefile .config
+            gcc -dumpfullversion
+            ldd --version | sed -n '1p'
+          } | sha256sum | cut -d' ' -f1)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "Runner cores: $(nproc)"
+          df -h .
+
+      - name: Restore exact toolchain
+        id: tc
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            wrt/staging_dir/host
+            wrt/staging_dir/toolchain-*
+          key: axq-tools-ubuntu2404-v2-${{ steps.fingerprint.outputs.key }}
+
+      - name: Cache compiler objects
+        uses: actions/cache@v4
+        with:
+          path: wrt/.ccache
+          key: axq-cc-2404-${{ runner.arch }}-${{ steps.fingerprint.outputs.key }}-${{ env.WRT_HASH }}-${{ hashFiles('999-zzz-9901-mt7981-axq-v2.patch') }}
+          restore-keys: |
+            axq-cc-2404-${{ runner.arch }}-${{ steps.fingerprint.outputs.key }}-
+            axq-cc-2404-${{ runner.arch }}-
+
       - name: Download sources
         run: |
           cd "$GITHUB_WORKSPACE/wrt"
 
-          make download -j"$(nproc)"
+          make download -j12
+
+      - name: Prepare host tools and cross compiler
+        env:
+          TOOLS_HIT: ${{ steps.tc.outputs.cache-hit }}
+          CCACHE_MAXSIZE: 2G
+        run: |
+          set -euo pipefail
+          cd wrt
+          # Call the same stamp targets used by world, so the cache can
+          # be saved even if a later experimental kernel compile fails.
+          cat >> Makefile <<'EOF'
+
+          ifneq ($(strip $(tools/stamp-compile)),)
+          .PHONY: axq-bootstrap
+          axq-bootstrap: $(tools/stamp-compile) $(toolchain/stamp-compile)
+          endif
+          EOF
+          if [ "$TOOLS_HIT" = true ]; then
+            shopt -s nullglob
+            tools=(staging_dir/host/stamp/.tools_compile*)
+            chains=(staging_dir/toolchain-*/stamp/.toolchain_compile*)
+            compilers=(staging_dir/toolchain-*/bin/aarch64*-gcc)
+            if (( ${#tools[@]} && ${#chains[@]} && ${#compilers[@]} )) && "${compilers[0]}" -dumpmachine | grep -q '^aarch64'; then
+              # Fresh git checkout times otherwise invalidate exact-match stamps.
+              touch -c "${tools[@]}"
+              touch -c "${chains[@]}"
+            else
+              echo "::warning::Toolchain cache incomplete. Running normal prerequisites."
+            fi
+          fi
+          make -j"$(nproc)" axq-bootstrap
+          # Fail before saving an empty or incomplete cache.
+          test -x staging_dir/host/bin/ccache
+          find staging_dir -path '*/bin/aarch64*-gcc' -print | grep -E 'toolchain-.*/bin/' 
+
+      - name: Save host tools and cross compiler
+        if: steps.tc.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            wrt/staging_dir/host
+            wrt/staging_dir/toolchain-*
+          key: ${{ steps.tc.outputs.cache-primary-key }}
 
       - name: Compile
+        env:
+          CCACHE_MAXSIZE: 2G
         run: |
           cd "$GITHUB_WORKSPACE/wrt"
 
           make -j"$(nproc)" || make -j1 V=s
+          find build_dir/target-* -path '*/drivers/net/ethernet/mediatek/mtk_eth_dbg.c' -exec grep -lF axq_profiles {} + | grep 'mtk_eth_dbg.c'
+          test -x files/usr/sbin/axq-test-v2
 
       - name: Verify generated AX3000T image
         run: |
@@ -313,7 +404,7 @@ jobs:
           tag_name: "${{ env.WRT_CONFIG }}-${{ env.WRT_INFO }}-${{ env.WRT_BRANCH }}-${{ env.WRT_DATE }}"
           name: "${{ env.WRT_CONFIG }}-${{ env.WRT_INFO }}-${{ env.WRT_BRANCH }}-${{ env.WRT_DATE }}"
           body: |
-            Clean Chasey ImmortalWrt build
+            Experimental AXQ v2 firmware. Run axq-test-v2 check over wired SSH.
 
             Source: ${{ inputs.WRT_REPO }}
             Branch: ${{ inputs.WRT_BRANCH }}
