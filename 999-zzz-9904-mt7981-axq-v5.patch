@@ -1,0 +1,438 @@
+Subject: [PATCH] net: mediatek: AXQ v5 MT7981 temporary download shaper trials
+
+--- a/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_dbg.c
+@@ -6,6 +6,11 @@
+ #include <linux/of_address.h>
+ #include <linux/of_mdio.h>
+ #include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/capability.h>
++#include <linux/mutex.h>
++#include <linux/math64.h>
++#include <linux/jiffies.h>
+ #include <linux/kernel.h>
+ #include <linux/pcs/pcs-mtk-lynxi.h>
+ #include <linux/pcs/pcs-mtk-usxgmii.h>
+@@ -74,6 +79,9 @@
+ 	.llseek = seq_lseek,
+ 	.release = single_release,
+ };
++
++/* Serialize debugfs page selection and the QTX MIB overlay. */
++static DEFINE_MUTEX(axq_window);
+ 
+ static ssize_t mtk_qdma_sched_read(struct file *file, char __user *user_buf,
+ 				   size_t count, loff_t *ppos)
+@@ -112,6 +120,7 @@
+ 			 "EN\tScheduling\tMAX\tQueue#\n%d\t%s%16d\t", enable,
+ 			 (scheduling == 1) ? "WRR" : "SP", max_rate);
+ 
++	mutex_lock(&axq_window);
+ 	for (i = 0; i < MTK_QDMA_NUM_QUEUES; i++) {
+ 		mtk_w32(eth, (i / MTK_QTX_PER_PAGE), soc->reg_map->qdma.page);
+ 		sch_reg = mtk_r32(eth, soc->reg_map->qdma.qtx_sch +
+@@ -123,6 +132,7 @@
+ 		if (id == scheduler)
+ 			len += scnprintf(buf + len, buf_len - len, "%d  ", i);
+ 	}
++	mutex_unlock(&axq_window);
+ 
+ 	len += scnprintf(buf + len, buf_len - len, "\n");
+ 	if (len > buf_len)
+@@ -226,6 +236,7 @@
+ 	if (!buf)
+ 		return -ENOMEM;
+ 
++	mutex_lock(&axq_window);
+ 	mtk_w32(eth, (id / MTK_QTX_PER_PAGE), soc->reg_map->qdma.page);
+ 	qtx_cfg = mtk_r32(eth, soc->reg_map->qdma.qtx_cfg +
+ 			       (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+@@ -287,6 +298,7 @@
+ 		mtk_m32(eth, MTK_MIB_ON_QTX_CFG, 0, soc->reg_map->qdma.qtx_mib_if);
+ 		mtk_m32(eth, MTK_VQTX_MIB_EN, 0, soc->reg_map->qdma.qtx_mib_if);
+ 	}
++	mutex_unlock(&axq_window);
+ 
+ 	len += scnprintf(buf + len, buf_len - len,
+ 			 "      EN     RATE     WEIGHT\n");
+@@ -323,7 +335,6 @@
+ 	size_t size;
+ 	u32 qtx_sch = 0, qtx_cfg = 0;
+ 
+-	mtk_w32(eth, (id / MTK_QTX_PER_PAGE), soc->reg_map->qdma.page);
+ 	if (length >= sizeof(line))
+ 		return -EINVAL;
+ 
+@@ -382,6 +393,8 @@
+ 		qtx_sch |= FIELD_PREP(MTK_QTX_SCH_MAX_RATE_MAN, max_rate);
+ 		qtx_sch |= FIELD_PREP(MTK_QTX_SCH_MAX_RATE_EXP, max_exp);
+ 	}
++	mutex_lock(&axq_window);
++	mtk_w32(eth, (id / MTK_QTX_PER_PAGE), soc->reg_map->qdma.page);
+ 	mtk_w32(eth, qtx_sch, soc->reg_map->qdma.qtx_sch +
+ 			      (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
+ 
+@@ -392,6 +405,7 @@
+ 	qtx_cfg |= FIELD_PREP(MTK_QTX_CFG_SW_RESV, resv);
+ 	mtk_w32(eth, qtx_cfg, soc->reg_map->qdma.qtx_cfg +
+ 			      (id % MTK_QTX_PER_PAGE) * MTK_QTX_OFFSET);
++	mutex_unlock(&axq_window);
+ 
+ 	size = strlen(line);
+ 	*offset += size;
+@@ -2896,6 +2910,340 @@
+ 	return 0;
+ }
+ 
++/* MT7981 only. Driver SCH3 is manual SCH4 (upper half of 0x479c).
++ * Never toggle global LEAKY_BK or install DMA virtual queue tables.
++ */
++#define AXQ_PREC 0x4628
++#define AXQ_H1 0x4640
++#define AXQ_H2 0x4644
++#define AXQ_SCH 0x479c
++#define AXQ_CFG(i) (0x44e0 - (i) * 16)
++#define AXQ_TX(i) (AXQ_CFG(i) + 4)
++static DEFINE_MUTEX(axq_trial_lock);
++
++struct axq_bin {
++	u32 n, sum[4], peak[4], full[4];
++};
++
++struct axq_stats {
++	bool active;
++	u32 count, samples, missed, mask, minfree, low;
++	unsigned long start;
++	struct axq_bin bin[36];
++};
++static struct axq_stats axq_stats;
++struct axq_profile {
++	u32 rate, depth, kind, count, low, seconds;
++};
++
++struct axq_saved {
++	u32 cfg[4], tx[4], count, mask, sch;
++	bool parent, red;
++};
++
++/* Decimal Mbit/s, depth code, 0 queue/1 token/2 leaky, queues, RED, time */
++static int axq_parse(char *cmd, struct axq_profile *p)
++{
++	unsigned int n = 0;
++	char *c, extra;
++
++	for (c = cmd; *c; c++) {
++		if (*c == ' ') {
++			n = 0;
++			continue;
++		}
++		if (*c < '0' || *c > '9' || ++n > 4)
++			return -EINVAL;
++	}
++	if (sscanf(cmd, "%u %u %u %u %u %u %c", &p->rate, &p->depth,
++		   &p->kind, &p->count, &p->low, &p->seconds, &extra) != 6 ||
++	    p->rate < 100 || p->rate > 1000 || p->rate % 10 ||
++	    p->depth > 3 || p->kind > 2 ||
++	    (p->count != 1 && (p->count != 4 || !p->kind)) ||
++	    (p->low && (p->low < 16 || p->low > 512)) ||
++	    p->seconds < 30 || p->seconds > 180)
++		return -EINVAL;
++	return 0;
++}
++
++static int axq_select(struct mtk_eth *eth, u32 page)
++{
++	u32 reg = eth->soc->reg_map->qdma.page;
++
++	mtk_m32(eth, 0xf, page, reg);
++	return (mtk_r32(eth, reg) & 0xf) == page ? 0 : -EIO;
++}
++
++/* Snapshot registers hidden by the vendor queue/scheduler text interface. */
++static int axq_v5_download(struct mtk_eth *eth, const struct axq_profile *p,
++		     struct axq_saved *save)
++{
++	u32 old, i, rate, parent, val, tx, mask;
++	int err = -EBUSY;
++
++	mutex_lock(&axq_window);
++	if (test_bit(MTK_RESETTING, &eth->state) ||
++	    (mtk_r32(eth, 0x46bc) & MTK_MIB_ON_QTX_CFG) ||
++	    mtk_r32(eth, 0x4690) || mtk_r32(eth, 0x4610) != 0x174444 ||
++	    mtk_r32(eth, AXQ_H1) != 0xffffffff || mtk_r32(eth, AXQ_H2))
++		goto out;
++	old = mtk_r32(eth, eth->soc->reg_map->qdma.page) & 15;
++	save->sch = mtk_r32(eth, AXQ_SCH) & 0xffff0000U;
++	if (save->sch & BIT(27))
++		goto restore;
++	for (i = 0; i < 64; i++) {
++		if (!(i % 16) && (axq_select(eth, i / 16) ||
++		    (mtk_r32(eth, AXQ_PREC) & 0xffff)))
++			goto restore;
++		if ((mtk_r32(eth, 0x4404 + 16 * (i % 16)) >> 30) == 3)
++			goto restore;
++	}
++	for (i = 0; i < p->count; i++) {
++		save->tx[i] = mtk_r32(eth, AXQ_TX(i));
++		save->cfg[i] = mtk_r32(eth, AXQ_CFG(i));
++		if (save->cfg[i] != 0x0404 || (save->tx[i] & 0xc0000800U))
++			goto restore;
++	}
++	err = -EIO;
++	rate = BIT(11) | ((p->rate / 10) << 4) | 4;
++	parent = 0x8000;
++	if (p->kind)
++		parent |= rate | (p->depth << 12) | (p->kind == 2 ? BIT(14) : 0);
++	save->parent = true;
++	mtk_m32(eth, 0xffff0000U, parent << 16, AXQ_SCH);
++	if ((mtk_r32(eth, AXQ_SCH) >> 16) != parent)
++		goto restore;
++	for (i = 0; i < p->count; i++) {
++		/* Equal weight, min off for aggregate trials; preserve v4 min
++		 * for the single queue rate control reference. */
++		tx = 0xc0004000U;
++		if (!p->kind)
++			tx |= (p->depth << 28) | (save->tx[i] & 0x0fff0000) | rate;
++		else
++			tx |= 0x30000000;
++		save->count++;
++		mtk_m32(eth, 0xffff, 0x0101, AXQ_CFG(i));
++		mtk_w32(eth, tx, AXQ_TX(i));
++		if (mtk_r32(eth, AXQ_TX(i)) != tx ||
++		    (mtk_r32(eth, AXQ_CFG(i)) & 0xffff) != 0x0101)
++			goto restore;
++	}
++	mask = p->count == 1 ? 0x4000 : 0x7800;
++	if (p->low) {
++		save->red = true;
++		val = (p->low << 16) | (p->low * 2);
++		mtk_w32(eth, val, AXQ_H1);
++		mtk_w32(eth, 0x10000 | (p->low * 3), AXQ_H2);
++		if (mtk_r32(eth, AXQ_H1) != val ||
++		    mtk_r32(eth, AXQ_H2) != (0x10000 | (p->low * 3)))
++			goto restore;
++		save->mask = mask;
++		mtk_m32(eth, mask, mask, AXQ_PREC);
++		if ((mtk_r32(eth, AXQ_PREC) & 0xffff) != mask)
++			goto restore;
++	}
++	memset(&axq_stats, 0, sizeof(axq_stats));
++	axq_stats.active = true;
++	axq_stats.mask = save->mask;
++	axq_stats.count = p->count;
++	axq_stats.low = p->low;
++	axq_stats.minfree = 65535;
++	axq_stats.start = jiffies;
++	err = 0;
++restore:
++	if (axq_select(eth, old))
++		err = -EIO;
++out:
++	mutex_unlock(&axq_window);
++	return err;
++}
++
++static int axq_stop(struct mtk_eth *eth, struct axq_saved *save)
++{
++	u32 old, i;
++	int err = 0;
++
++	if (!save->parent)
++		return 0;
++	mutex_lock(&axq_window);
++	old = mtk_r32(eth, eth->soc->reg_map->qdma.page) & 15;
++	if (axq_select(eth, 3)) {
++		err = -EIO;
++		goto restore;
++	}
++	if (save->mask) {
++		mtk_m32(eth, save->mask, 0, AXQ_PREC);
++		if (mtk_r32(eth, AXQ_PREC) & save->mask)
++			err = -EIO;
++	}
++	for (i = 0; i < save->count; i++) {
++		mtk_w32(eth, save->tx[i], AXQ_TX(i));
++		mtk_m32(eth, 0xffff, save->cfg[i], AXQ_CFG(i));
++		if (mtk_r32(eth, AXQ_TX(i)) != save->tx[i] ||
++		    (mtk_r32(eth, AXQ_CFG(i)) & 0xffff) != save->cfg[i])
++			err = -EIO;
++	}
++restore:
++	if (axq_select(eth, old))
++		err = -EIO;
++	mtk_m32(eth, 0xffff0000U, save->sch, AXQ_SCH);
++	if ((mtk_r32(eth, AXQ_SCH) & 0xffff0000U) != save->sch)
++		err = -EIO;
++	if (save->red) {
++		mtk_w32(eth, 0xffffffff, AXQ_H1);
++		mtk_w32(eth, 0, AXQ_H2);
++		if (mtk_r32(eth, AXQ_H1) != 0xffffffff || mtk_r32(eth, AXQ_H2))
++			err = -EIO;
++	}
++	axq_stats.active = false;
++	mutex_unlock(&axq_window);
++	return err;
++}
++
++static int axq_poll(struct mtk_eth *eth, struct seq_file *m)
++{
++	struct axq_stats *s = &axq_stats;
++	struct axq_bin *w;
++	u32 old, i, n, a[4], tx[4], cfg[4], mask, avail, tables = 0;
++	int err = -EBUSY;
++
++	mutex_lock(&axq_window);
++	if (test_bit(MTK_RESETTING, &eth->state) ||
++	    (mtk_r32(eth, 0x46bc) & MTK_MIB_ON_QTX_CFG))
++		goto out;
++	old = mtk_r32(eth, eth->soc->reg_map->qdma.page) & 15;
++	err = -EIO;
++	if (axq_select(eth, 3)) {
++		axq_select(eth, old);
++		goto out;
++	}
++	for (i = 0; i < 4; i++) {
++		cfg[i] = mtk_r32(eth, AXQ_CFG(i));
++		a[i] = cfg[i] >> 16;
++		if (m)
++			tx[i] = mtk_r32(eth, AXQ_TX(i));
++	}
++	avail = mtk_r32(eth, 0x4728) & 0xffff;
++	mask = mtk_r32(eth, AXQ_PREC) & 0xffff;
++	if (axq_select(eth, old))
++		goto out;
++	if (!m) {
++		if (mask != s->mask)
++			goto out;
++		n = (jiffies - s->start) / (5 * HZ);
++		if (n < ARRAY_SIZE(s->bin)) {
++			w = &s->bin[n];
++			w->n++;
++			for (i = 0; i < s->count; i++) {
++				w->sum[i] += a[i];
++				w->peak[i] = max(w->peak[i], a[i]);
++				if (s->low && a[i] >= s->low)
++					w->full[i]++;
++			}
++		}
++		s->samples++;
++		s->minfree = min(s->minfree, avail);
++	} else {
++		for (i = 0; i < 8; i++)
++			if (mtk_r32(eth, 0x4580 + i * 4))
++				tables |= BIT(i);
++		seq_printf(m, "v=5 active=%u queues=%u red=%04x low=%u sch3=%04x global_leaky=%u h1=%08x h2=%08x fc=%08x\n",
++			   s->active, s->count, mask, s->low, mtk_r32(eth, AXQ_SCH) >> 16,
++			   !!(mtk_r32(eth, 0x4604) & BIT(11)), mtk_r32(eth, AXQ_H1),
++			   mtk_r32(eth, AXQ_H2), mtk_r32(eth, 0x4610));
++		seq_printf(m, "vq_num=%08x table_mask=%02x vq_sch=%08x bind03=%08x bind47=%08x\n",
++			   mtk_r32(eth, 0x4690), tables, mtk_r32(eth, 0x4698),
++			   mtk_r32(eth, 0x47c0), mtk_r32(eth, 0x47c4));
++		for (i = 0; i < 4; i++)
++			seq_printf(m, "q%u tx=%08x resv=%04x depth=%u\n",
++				   62 - i, tx[i], cfg[i] & 0xffff, a[i]);
++		seq_printf(m, "samples=%u missed=%u minfree=%u free=%u\n",
++			   s->samples, s->missed, s->minfree, avail);
++		if (!s->active)
++			for (n = 0; n < ARRAY_SIZE(s->bin); n++) {
++				w = &s->bin[n];
++				if (!w->n)
++					continue;
++				for (i = 0; i < s->count; i++)
++					seq_printf(m, "sec=%u q=%u n=%u avg=%u peak=%u at_or_above_low=%u\n",
++						   5 * n, 62 - i, w->n, w->sum[i] / w->n,
++						   w->peak[i], w->full[i]);
++			}
++	}
++	err = 0;
++out:
++	mutex_unlock(&axq_window);
++	return err;
++}
++
++
++static int axq_show(struct seq_file *m, void *unused)
++{
++	return axq_poll(m->private, m);
++}
++
++static int axq_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, axq_show, inode->i_private);
++}
++
++static ssize_t axq_write(struct file *file, const char __user *buf,
++			 size_t len, loff_t *pos)
++{
++	struct seq_file *seq = file->private_data;
++	struct mtk_eth *eth = seq->private;
++	struct axq_saved save = {};
++	struct axq_profile p = {};
++	unsigned long until;
++	char cmd[48] = {};
++	int err;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (len < 4 || len >= sizeof(cmd))
++		return -EINVAL;
++	if (copy_from_user(cmd, buf, len))
++		return -EFAULT;
++	if (memchr(cmd, 0, len))
++		return -EINVAL;
++	if (cmd[len - 1] == '\n')
++		cmd[len - 1] = 0;
++	if (axq_parse(cmd, &p))
++		return -EINVAL;
++	if (!mutex_trylock(&axq_trial_lock))
++		return -EBUSY;
++	err = axq_v5_download(eth, &p, &save);
++	until = jiffies + p.seconds * HZ;
++	while (!err && time_before(jiffies, until)) {
++		err = axq_poll(eth, NULL);
++		if (err) {
++			mutex_lock(&axq_window);
++			axq_stats.missed++;
++			mutex_unlock(&axq_window);
++			break;
++		}
++		if (msleep_interruptible(20))
++			err = -EINTR;
++	}
++	if (axq_stop(eth, &save)) {
++		dev_err(eth->dev, "AXQ restore failed, verify status and reboot\n");
++		err = -EIO;
++	}
++	mutex_unlock(&axq_trial_lock);
++	if (err)
++		return err;
++	return len;
++}
++
++static const struct file_operations axq_fops = {
++	.owner = THIS_MODULE,
++	.open = axq_open,
++	.read = seq_read,
++	.write = axq_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
+ int mtk_eth_debugfs_init(struct mtk_eth *eth)
+ {
+ 	char name[16];
+@@ -2929,6 +3277,13 @@
+ 				    eth->debugfs->root, eth,
+ 				    &mtk_eth_debugfs_mt7530sw_regs_fops);
+ 	}
++
++	if (of_device_is_compatible(eth->dev->of_node, "mediatek,mt7981-eth") &&
++	    eth->soc->reg_map->qdma.qtx_cfg == 0x4400 &&
++	    eth->soc->reg_map->qdma.page == 0x45f0 &&
++	    MTK_QDMA_NUM_QUEUES >= 64)
++		debugfs_create_file("axq_trial", 0600, eth->debugfs->root,
++				    eth, &axq_fops);
+ 
+ 	if (mtk_is_netsys_v3_or_greater(eth))
+ 		debugfs_create_file("qdma_pppq", 0444, eth->debugfs->root,
