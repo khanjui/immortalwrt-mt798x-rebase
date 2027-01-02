@@ -71,21 +71,22 @@ jobs:
 
           echo "WRT_HASH=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
-      - name: Install AXQ v4 patch and router utility
+      - name: Install AXQ v5 patch and router utility
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/wrt"
           patchdir=target/linux/mediatek/patches-6.12
-          patch=999-zzz-9903-mt7981-axq-v4.patch
+          patch=999-zzz-9904-mt7981-axq-v5.patch
           test -d "$patchdir"
+          test ! -e "$patchdir/999-zzz-9903-mt7981-axq-v4.patch"
           test ! -e "$patchdir/999-zzz-9902-mt7981-axq-v3.patch"
           test ! -e "$patchdir/999-zzz-9901-mt7981-axq-v2.patch"
           test ! -e "$patchdir/999-zzz-9900-mt7981-q62-red-trial.patch"
           install -m 0644 "$GITHUB_WORKSPACE/$patch" "$patchdir/$patch"
-          install -Dm755 "$GITHUB_WORKSPACE/axq-test-v4.sh" files/usr/sbin/axq-test-v4
-          sed -i 's/\r$//' "$patchdir/$patch" files/usr/sbin/axq-test-v4
-          sh -n files/usr/sbin/axq-test-v4
-          sha256sum "$patchdir/$patch" files/usr/sbin/axq-test-v4
+          install -Dm755 "$GITHUB_WORKSPACE/axq-test-v5.sh" files/usr/sbin/axq-test-v5
+          sed -i 's/\r$//' "$patchdir/$patch" files/usr/sbin/axq-test-v5
+          sh -n files/usr/sbin/axq-test-v5
+          sha256sum "$patchdir/$patch" files/usr/sbin/axq-test-v5
 
       - name: Verify Chasey source
         run: |
@@ -258,7 +259,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: wrt/.ccache
-          key: axq-cc-2404-${{ runner.arch }}-${{ steps.fingerprint.outputs.key }}-${{ env.WRT_HASH }}-${{ hashFiles('999-zzz-9903-mt7981-axq-v4.patch') }}
+          key: axq-cc-2404-${{ runner.arch }}-${{ steps.fingerprint.outputs.key }}-${{ env.WRT_HASH }}-${{ hashFiles('999-zzz-9904-mt7981-axq-v5.patch') }}
           restore-keys: |
             axq-cc-2404-${{ runner.arch }}-${{ steps.fingerprint.outputs.key }}-
             axq-cc-2404-${{ runner.arch }}-
@@ -319,8 +320,8 @@ jobs:
           cd "$GITHUB_WORKSPACE/wrt"
 
           make -j"$(nproc)" || make -j1 V=s
-          find build_dir/target-* -path '*/drivers/net/ethernet/mediatek/mtk_eth_dbg.c' -exec grep -lF axq_v4_queue {} + | grep 'mtk_eth_dbg.c'
-          test -x files/usr/sbin/axq-test-v4
+          find build_dir/target-* -path '*/drivers/net/ethernet/mediatek/mtk_eth_dbg.c' -exec grep -lF axq_v5_download {} + | grep 'mtk_eth_dbg.c'
+          test -x files/usr/sbin/axq-test-v5
 
       - name: Verify generated AX3000T image
         run: |
@@ -406,7 +407,7 @@ jobs:
           tag_name: "${{ env.WRT_CONFIG }}-${{ env.WRT_INFO }}-${{ env.WRT_BRANCH }}-${{ env.WRT_DATE }}"
           name: "${{ env.WRT_CONFIG }}-${{ env.WRT_INFO }}-${{ env.WRT_BRANCH }}-${{ env.WRT_DATE }}"
           body: |
-            Experimental AXQ v4 firmware. Run axq-test-v4 check over wired SSH.
+            Experimental AXQ v5 firmware. Run axq-test-v5 check over wired SSH.
 
             Source: ${{ inputs.WRT_REPO }}
             Branch: ${{ inputs.WRT_BRANCH }}
